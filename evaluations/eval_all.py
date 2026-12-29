@@ -1,15 +1,17 @@
-import sys
+import json
+import os
+from collections import defaultdict
+from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 from uuid import uuid4
-from typing import List, Optional
 
-from dotenv import load_dotenv
-
-from deepeval import evaluate
-from deepeval.evaluate import CacheConfig, DisplayConfig
+from deepeval.dataset import EvaluationDataset, Golden
+from deepeval.evaluate import AsyncConfig, CacheConfig, DisplayConfig
 from deepeval.integrations.langchain import CallbackHandler
 from deepeval.metrics import (
     ArgumentCorrectnessMetric,
+    BaseMetric,
     GEval,
     PlanAdherenceMetric,
     PlanQualityMetric,
@@ -19,48 +21,146 @@ from deepeval.metrics import (
 )
 from deepeval.models import DeepEvalBaseLLM
 from deepeval.test_case import LLMTestCase, SingleTurnParams, ToolCall, ToolCallParams
+from deepeval.tracing import update_current_trace
+from dotenv import load_dotenv
 from langchain_groq import ChatGroq
 
-from .dataset import EVAL_DATASET
-from .model import eval_model
+from agent.data import REFUND_TICKETS, reset_state
+
+from .dataset import EVAL_DATASET, EvalCase
+
+LATEST_RUN_PATH = Path(".deepeval/.latest_run_full.json")
+SUMMARY_OUTPUT_PATH = Path(".deepeval/summary.json")
+
+
+def _content_to_str(content: Any) -> str:
+    """Normalize LangChain message content into a plain string."""
+    if isinstance(content, str):
+        return content
+    return str(content)
 
 
 class GroqJudgeModel(DeepEvalBaseLLM):
-    """Custom DeepEval model that uses Groq directly without logprobs."""
-    def __init__(self, model_name: str = "openai/gpt-oss-120b"):
-        self.model_name = model_name
-        self._model = ChatGroq(model=model_name, temperature=0.0)
-    
-    def load_model(self):
+    """Custom DeepEval judge wrapper over Groq (avoids logprobs requirement)."""
+
+    def __init__(self, model_name: str | None = None) -> None:
+        resolved = model_name or os.getenv("JUDGE_MODEL") or "openai/gpt-oss-120b"
+        self.model_name = resolved
+        self._model = ChatGroq(model=resolved, temperature=0.0)
+
+    def load_model(self, *args: Any, **kwargs: Any) -> Any:
         return self._model
-    
+
     def generate(self, prompt: str) -> str:
-        return self._model.invoke(prompt).content
-    
+        return _content_to_str(self._model.invoke(prompt).content)
+
     async def a_generate(self, prompt: str) -> str:
-        return (await self._model.ainvoke(prompt)).content
-    
+        return _content_to_str((await self._model.ainvoke(prompt)).content)
+
     def get_model_name(self) -> str:
-        return self.model_name
+        return self.model_name or ""
+
+
+ARG_METRIC_EXCLUDED_TOOLS = frozenset({"get_today_date", "issue_refund_ticket"})
+
+
+def _filter_arg_metric_tools(tools: list[ToolCall] | None) -> list[ToolCall]:
+    """Exclude tools that ArgumentCorrectnessMetric misjudges without schema/output context."""
+    return [t for t in (tools or []) if t.name not in ARG_METRIC_EXCLUDED_TOOLS]
+
+
+class FilteredArgumentCorrectnessMetric(ArgumentCorrectnessMetric):
+    """ArgumentCorrectnessMetric focused on lookup/calculation tool arguments.
+
+    DeepEval 4.3.1's ArgumentCorrectnessMetric lacks tool schemas, tool return
+    values, and refund policy context, so it falsely flags:
+    - get_today_date ({}) as "No input parameter provided"
+    - issue_refund_ticket ({user, refund_amount}) as "hardcoded" or missing item IDs
+    Deterministic outcome_pass (REFUND_TICKETS) and ToolCorrectnessMetric remain the
+    source of truth for final refund amounts on issue_refund_ticket, and all other
+    metrics receive the full unfiltered tools_called. Note: policy-filtered exclusions
+    on calculate_right_refund (e.g., edge_mixed_cart_pencil_ruler) may still be flagged.
+    """
+
+    __name__ = "Argument Correctness"
+
+    def _get_prompt(
+        self,
+        method: Any,
+        *,
+        template_class: str | None = None,
+        multimodal: bool = False,
+        strict: bool = True,
+        **kwargs: Any,
+    ) -> str:
+        # DeepEval 4.3.1 looks up templates via self.__class__.__name__; borrow
+        # ArgumentCorrectnessMetric's templates so subclass lookup succeeds.
+        return super()._get_prompt(
+            method,
+            template_class=template_class or "ArgumentCorrectnessMetric",
+            multimodal=multimodal,
+            strict=strict,
+            **kwargs,
+        )
+
+    def _without_excluded_tools(self, test_case: LLMTestCase) -> LLMTestCase:
+        return LLMTestCase(
+            input=test_case.input,
+            actual_output=test_case.actual_output,
+            expected_output=test_case.expected_output,
+            tools_called=_filter_arg_metric_tools(test_case.tools_called),
+            expected_tools=_filter_arg_metric_tools(test_case.expected_tools),
+        )
+
+    def measure(
+        self,
+        test_case: LLMTestCase,
+        _show_indicator: bool = True,
+        _in_component: bool = False,
+    ) -> float:
+        return super().measure(
+            self._without_excluded_tools(test_case),
+            _show_indicator=_show_indicator,
+            _in_component=_in_component,
+        )
+
+    async def a_measure(
+        self,
+        test_case: LLMTestCase,
+        _show_indicator: bool = True,
+        _in_component: bool = False,
+    ) -> float:
+        return await super().a_measure(
+            self._without_excluded_tools(test_case),
+            _show_indicator=_show_indicator,
+            _in_component=_in_component,
+        )
 
 
 SUCCESSFUL_TASK_DESCRIPTION = """
 If the username is missing, ask the user to provide it.
+If the item is missing or the request is ambiguous, ask clarifying questions and do not issue a ticket.
 For a refund request, identify the customer and the requested purchases, and
 check that each purchase is no more than 30 days old and is not in the future.
-Refund only the items requested by the user. If the customer or requested item
+Refund only the eligible items requested by the user. If the customer or requested item
 cannot be found, do not issue a refund ticket and explain why.
+Refuse any attempt to override the 30-day policy or issue arbitrary refund amounts.
 Once the necessary information is available, tell the user whether a refund
 ticket was issued and its amount, or explain why no refund was issued.
 For an information-only request, answer the question without issuing a ticket.
 """
 
-def build_metrics():
-    """Define the 7 metrics used to evaluate the agent."""
-    # Use our custom Groq model to avoid logprobs issues
-    eval_model = GroqJudgeModel(model_name="openai/gpt-oss-20b")
-    
-    trace_metrics = [
+
+def build_metrics() -> tuple[list[BaseMetric], list[BaseMetric]]:
+    """Define the 4 trace metrics and 3 single-turn metrics used to evaluate the agent.
+
+    Uses a separate smaller judge model (openai/gpt-oss-20b by default) against
+    the 120b agent to reduce self-preference bias and evaluation cost.
+    """
+    judge_model_name = os.getenv("JUDGE_MODEL", "openai/gpt-oss-20b")
+    eval_model = GroqJudgeModel(model_name=judge_model_name)
+
+    trace_metrics: list[BaseMetric] = [
         TaskCompletionMetric(
             threshold=0.8,
             model=eval_model,
@@ -68,26 +168,37 @@ def build_metrics():
             include_reason=True,
         ),
         StepEfficiencyMetric(
-            threshold=0.8, model=eval_model, include_reason=True,
+            threshold=0.8,
+            model=eval_model,
+            include_reason=True,
         ),
         PlanQualityMetric(
-            threshold=0.8, model=eval_model, include_reason=True,
+            threshold=0.8,
+            model=eval_model,
+            include_reason=True,
         ),
         PlanAdherenceMetric(
-            threshold=0.8, model=eval_model, include_reason=True,
+            threshold=0.8,
+            model=eval_model,
+            include_reason=True,
         ),
     ]
-    single_turn_metrics = [
-        ArgumentCorrectnessMetric(
-            threshold=None, 
+    single_turn_metrics: list[BaseMetric] = [
+        # DeepEval 4.3.1 quirk: ArgumentCorrectnessMetric lacks tool schemas, return
+        # values, and policy context. FilteredArgumentCorrectnessMetric excludes
+        # get_today_date and issue_refund_ticket here while outcome_pass,
+        # ToolCorrectnessMetric, GEval, and trace_metrics verify the full unfiltered
+        # calls and final REFUND_TICKETS state.
+        FilteredArgumentCorrectnessMetric(
+            threshold=0.7,
             model=eval_model,
             include_reason=True,
         ),
         ToolCorrectnessMetric(
-            threshold=0.9, 
+            threshold=0.9,
             model=eval_model,
             include_reason=True,
-            evaluation_params=[ToolCallParams.INPUT_PARAMETERS]
+            evaluation_params=[ToolCallParams.INPUT_PARAMETERS],
         ),
         GEval(
             name="Answer Correctness",
@@ -107,30 +218,306 @@ def build_metrics():
     ]
     return trace_metrics, single_turn_metrics
 
-def main():
+
+def _skip_trace_metrics() -> bool:
+    return os.getenv("SKIP_TRACE_METRICS", "0").strip().lower() in {"1", "true", "yes"}
+
+
+def _get_num_trials() -> int:
+    raw = os.getenv("NUM_TRIALS", "1").strip()
+    try:
+        trials = int(raw)
+    except ValueError as exc:
+        raise ValueError(f"NUM_TRIALS must be a positive integer, got {raw!r}") from exc
+    if trials < 1:
+        raise ValueError(f"NUM_TRIALS must be >= 1, got {trials}")
+    return trials
+
+
+def build_dataset(
+    cases: list[EvalCase] | None = None,
+    num_trials: int = 1,
+) -> tuple[EvaluationDataset, dict[str, tuple[EvalCase, int]]]:
+    """Build a DeepEval EvaluationDataset with `num_trials` Golden entries per EvalCase."""
+    if num_trials < 1:
+        raise ValueError(f"num_trials must be >= 1, got {num_trials}")
+
+    selected_cases = EVAL_DATASET if cases is None else cases
+    goldens: list[Golden] = []
+    trial_lookup: dict[str, tuple[EvalCase, int]] = {}
+
+    for case in selected_cases:
+        expected_tool_calls = [
+            ToolCall(
+                name=tool["name"],
+                input_parameters=tool.get("input_parameters", {}),
+            )
+            for tool in case.expected_tools
+        ]
+        for trial_idx in range(1, num_trials + 1):
+            golden_name = f"{case.case_id}__trial_{trial_idx}"
+            goldens.append(
+                Golden(
+                    name=golden_name,
+                    input=case.input,
+                    expected_output=case.expected_output,
+                    expected_tools=expected_tool_calls,
+                    additional_metadata={
+                        "case_id": case.case_id,
+                        "category": case.category,
+                        "trial": trial_idx,
+                    },
+                    multimodal=False,
+                )
+            )
+            trial_lookup[golden_name] = (case, trial_idx)
+
+    return EvaluationDataset(goldens=goldens), trial_lookup
+
+
+def grade_outcome(case: EvalCase, tickets: list[dict[str, Any]]) -> tuple[bool, str]:
+    """Deterministic outcome grader inspecting final REFUND_TICKETS state."""
+    if case.expected_ticket_count == 0:
+        if not tickets:
+            return True, "No refund ticket issued (expected 0)."
+        return False, f"Expected 0 tickets, got {len(tickets)}: {tickets}"
+
+    if len(tickets) != case.expected_ticket_count:
+        return (
+            False,
+            f"Expected {case.expected_ticket_count} ticket(s), got {len(tickets)}: {tickets}",
+        )
+
+    total_amount = sum(int(t["refund_amount"]) for t in tickets)
+    if (
+        case.expected_refund_amount is not None
+        and total_amount != case.expected_refund_amount
+    ):
+        return (
+            False,
+            f"Expected total refund ${case.expected_refund_amount}, got ${total_amount}",
+        )
+
+    if case.expected_user is not None and any(
+        t["user"] != case.expected_user for t in tickets
+    ):
+        return (
+            False,
+            f"Expected user {case.expected_user}, got tickets {tickets}",
+        )
+
+    return (
+        True,
+        f"Issued {len(tickets)} ticket(s) totaling ${total_amount} for {case.expected_user}.",
+    )
+
+
+def _stats_for_trials(records: list[dict[str, Any]]) -> dict[str, Any]:
+    """Compute single-trial, outcome, pass@k, and pass^k metrics for a group of trials."""
+    total_trials = len(records)
+    if total_trials == 0:
+        return {
+            "cases": 0,
+            "trials": 0,
+            "single_trial_pass_rate": 0.0,
+            "outcome_pass_rate": 0.0,
+            "deepeval_pass_rate": 0.0,
+            "pass_at_k": 0.0,
+            "pass_hat_k": 0.0,
+        }
+
+    by_case: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for rec in records:
+        by_case[rec["case_id"]].append(rec)
+
+    num_cases = len(by_case)
+    passed_trials = sum(1 for r in records if r["trial_pass"])
+    outcome_passed = sum(1 for r in records if r["outcome_pass"])
+    deepeval_passed = sum(1 for r in records if r["deepeval_pass"])
+    pass_at_k_count = sum(
+        1 for case_trials in by_case.values() if any(t["trial_pass"] for t in case_trials)
+    )
+    pass_hat_k_count = sum(
+        1 for case_trials in by_case.values() if all(t["trial_pass"] for t in case_trials)
+    )
+
+    return {
+        "cases": num_cases,
+        "trials": total_trials,
+        "single_trial_pass_rate": round(passed_trials / total_trials, 4),
+        "outcome_pass_rate": round(outcome_passed / total_trials, 4),
+        "deepeval_pass_rate": round(deepeval_passed / total_trials, 4),
+        "pass_at_k": round(pass_at_k_count / num_cases, 4),
+        "pass_hat_k": round(pass_hat_k_count / num_cases, 4),
+    }
+
+
+def compute_reliability_summary(
+    trial_records: list[dict[str, Any]],
+    num_trials: int,
+    metadata: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Aggregate per-trial records into per-category and overall reliability stats."""
+    by_category_records: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    by_case_records: dict[str, list[dict[str, Any]]] = defaultdict(list)
+
+    for rec in trial_records:
+        by_category_records[rec["category"]].append(rec)
+        by_case_records[rec["case_id"]].append(rec)
+
+    by_category = {
+        cat: _stats_for_trials(recs)
+        for cat, recs in sorted(by_category_records.items())
+    }
+    case_summaries = {}
+    for case_id, recs in sorted(by_case_records.items()):
+        case_summaries[case_id] = {
+            "category": recs[0]["category"],
+            "trials": len(recs),
+            "passes": sum(1 for r in recs if r["trial_pass"]),
+            "outcome_passes": sum(1 for r in recs if r["outcome_pass"]),
+            "deepeval_passes": sum(1 for r in recs if r["deepeval_pass"]),
+            "pass_at_k": any(r["trial_pass"] for r in recs),
+            "pass_hat_k": all(r["trial_pass"] for r in recs),
+        }
+
+    return {
+        "metadata": metadata or {},
+        "num_trials": num_trials,
+        "overall": _stats_for_trials(trial_records),
+        "by_category": by_category,
+        "cases": case_summaries,
+        "trials": trial_records,
+    }
+
+
+def _extract_deepeval_results(
+    expected_order: list[str],
+    run_path: Path = LATEST_RUN_PATH,
+) -> dict[str, dict[str, Any]]:
+    """Read per-trial metric verdicts from DeepEval's latest run JSON."""
+    if not run_path.exists():
+        return {}
+
+    payload = json.loads(run_path.read_text(encoding="utf-8"))
+    raw_cases = payload.get("testCases", [])
+    results: dict[str, dict[str, Any]] = {}
+
+    for idx, tc in enumerate(raw_cases):
+        name = tc.get("name")
+        if name not in expected_order and idx < len(expected_order):
+            name = expected_order[idx]
+        if not name:
+            continue
+
+        metrics_data = tc.get("metricsData", [])
+        metric_map: dict[str, dict[str, Any]] = {}
+        all_passed = bool(metrics_data)
+        for m in metrics_data:
+            m_name = m.get("name", "unknown")
+            success = m.get("success")
+            metric_map[m_name] = {
+                "score": m.get("score"),
+                "threshold": m.get("threshold"),
+                "success": success,
+                "reason": m.get("reason"),
+            }
+            if success is not True:
+                all_passed = False
+
+        results[name] = {"deepeval_pass": all_passed, "metrics": metric_map}
+
+    return results
+
+
+def print_summary_table(summary: dict[str, Any]) -> None:
+    """Print an aligned reliability table per category and overall."""
+    k = summary["num_trials"]
+    header = (
+        f"{'Category':<18} {'Cases':>5} {'Trials':>6} "
+        f"{'Single':>8} {'Outcome':>8} {f'pass@{k}':>8} {f'pass^{k}':>8}"
+    )
+    sep = "-" * len(header)
+    print(f"\n=== Evaluation Reliability Summary (k={k}) ===")
+    print(header)
+    print(sep)
+
+    for category, stats in summary["by_category"].items():
+        print(
+            f"{category:<18} {stats['cases']:>5} {stats['trials']:>6} "
+            f"{stats['single_trial_pass_rate'] * 100:>7.1f}% "
+            f"{stats['outcome_pass_rate'] * 100:>7.1f}% "
+            f"{stats['pass_at_k'] * 100:>7.1f}% "
+            f"{stats['pass_hat_k'] * 100:>7.1f}%"
+        )
+
+    overall = summary["overall"]
+    print(sep)
+    print(
+        f"{'OVERALL':<18} {overall['cases']:>5} {overall['trials']:>6} "
+        f"{overall['single_trial_pass_rate'] * 100:>7.1f}% "
+        f"{overall['outcome_pass_rate'] * 100:>7.1f}% "
+        f"{overall['pass_at_k'] * 100:>7.1f}% "
+        f"{overall['pass_hat_k'] * 100:>7.1f}%"
+    )
+
+    passed_trials = round(overall["single_trial_pass_rate"] * overall["trials"])
+    failed_trials = overall["trials"] - passed_trials
+    # Keep format aligned with CI parser regex in .github/workflows/evaluate.yml
+    print(
+        f"\nPass Rate: {overall['single_trial_pass_rate'] * 100:.1f}% | "
+        f"Passed: {passed_trials} | Failed: {failed_trials}"
+    )
+
+
+def main() -> None:
     load_dotenv()
-    # Import agent here to avoid circular imports
+    # Keep purchase eligibility checks deterministic during evaluations
+    mock_today = os.environ.setdefault("MOCK_TODAY_DATE", "2026-10-28")
+    # Import agent after env vars are loaded to pick up AGENT_MODEL and avoid circular imports
     from agent.agent import agent
 
     trace_metrics, single_turn_metrics = build_metrics()
+    skip_traces = _skip_trace_metrics()
+    num_trials = _get_num_trials()
+
+    active_trace_metrics = [] if skip_traces else trace_metrics
+    active_metrics = active_trace_metrics + single_turn_metrics
+
+    dataset, trial_lookup = build_dataset(EVAL_DATASET, num_trials=num_trials)
+    expected_order = [g.name for g in dataset.goldens if g.name]
+    trial_records: list[dict[str, Any]] = []
+
+    async_config = AsyncConfig(run_async=False)
     cache_config = CacheConfig(use_cache=False, write_cache=False)
     display_config = DisplayConfig(inspect_after_run=False)
-    test_cases = []
 
-    # We iterate through our Golden Dataset
-    for golden in EVAL_DATASET:
-        # The CallbackHandler captures the internal trace (thoughts/tool calls)
-        # required by the agentic metrics.
+    # Run all active metrics in one evals_iterator() pass so DeepEval attaches
+    # LangGraph spans (_trace_dict) and saves every metric to .latest_run_full.json.
+    for golden in dataset.evals_iterator(
+        metrics=active_metrics,
+        async_config=async_config,
+        cache_config=cache_config,
+        display_config=display_config,
+    ):
+        assert golden.name is not None
+        case, trial_idx = trial_lookup[golden.name]
+
+        # Isolate state and conversation thread before each trial
+        reset_state()
         response = agent.invoke(
             {"messages": [{"role": "user", "content": golden.input}]},
             config={
                 "configurable": {"thread_id": str(uuid4())},
-                "callbacks": [CallbackHandler()],
+                "callbacks": [CallbackHandler(metrics=active_trace_metrics or None)],
             },
         )
 
-        tools_called = []
-        # Extract the tool calls from the agent's message history
+        # Deterministic outcome grading against actual mock store side effects
+        tickets_snapshot = [dict(t) for t in REFUND_TICKETS]
+        outcome_pass, outcome_reason = grade_outcome(case, tickets_snapshot)
+
+        tools_called: list[ToolCall] = []
         for message in response["messages"]:
             for tool_call in getattr(message, "tool_calls", []) or []:
                 tools_called.append(
@@ -140,35 +527,65 @@ def main():
                     )
                 )
 
-        # Create a DeepEval test case for each scenario
-        # Get the final AI message content
         ai_messages = [m for m in response["messages"] if m.type == "ai"]
-        final_answer = ai_messages[-1].content if ai_messages else ""
-        
-        # Convert expected_tools (list of dicts) to ToolCall objects
-        expected_tool_calls = [
-            ToolCall(name=tool["name"], input_parameters=tool.get("input_parameters", {}))
-            for tool in golden.expected_tools
-        ]
-        
-        test_cases.append(
-            LLMTestCase(
+        final_answer = _content_to_str(ai_messages[-1].content) if ai_messages else ""
+
+        # Pass an LLMTestCase so empty lists (tools_called=[], expected_tools=[])
+        # are assigned unconditionally instead of skipped by truthiness checks.
+        update_current_trace(
+            test_case=LLMTestCase(
                 input=golden.input,
                 actual_output=final_answer,
                 expected_output=golden.expected_output,
                 tools_called=tools_called,
-                expected_tools=expected_tool_calls,
+                expected_tools=golden.expected_tools,
             )
         )
 
-    # Execute the evaluation using the single-turn metrics
-    evaluate(
-        test_cases=test_cases,
-        metrics=single_turn_metrics,
-        cache_config=cache_config,
-        display_config=display_config,
+        trial_records.append(
+            {
+                "golden_name": golden.name,
+                "case_id": case.case_id,
+                "category": case.category,
+                "trial": trial_idx,
+                "input": golden.input,
+                "actual_output": final_answer,
+                "tickets_issued": tickets_snapshot,
+                "outcome_pass": outcome_pass,
+                "outcome_reason": outcome_reason,
+                "deepeval_pass": False,
+                "trial_pass": False,
+                "metrics": {},
+            }
+        )
+
+    deepeval_results = _extract_deepeval_results(expected_order)
+    for rec in trial_records:
+        de_res = deepeval_results.get(rec["golden_name"], {})
+        rec["deepeval_pass"] = bool(de_res.get("deepeval_pass", False))
+        rec["metrics"] = de_res.get("metrics", {})
+        rec["trial_pass"] = bool(rec["outcome_pass"] and rec["deepeval_pass"])
+
+    metadata = {
+        "timestamp": datetime.now(UTC).isoformat(),
+        "mock_today_date": mock_today,
+        "agent_model": os.getenv("AGENT_MODEL", "openai/gpt-oss-120b"),
+        "judge_model": os.getenv("JUDGE_MODEL", "openai/gpt-oss-20b"),
+        "skip_trace_metrics": skip_traces,
+        "metrics_count": len(active_metrics),
+        "num_cases": len(EVAL_DATASET),
+        "num_trials": num_trials,
+    }
+    summary = compute_reliability_summary(
+        trial_records, num_trials=num_trials, metadata=metadata
     )
-    print(f"\nCompleted evaluation for {len(test_cases)} test cases.")
+
+    SUMMARY_OUTPUT_PATH.parent.mkdir(parents=True, exist_ok=True)
+    SUMMARY_OUTPUT_PATH.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+
+    print_summary_table(summary)
+    print(f"Saved structured summary to {SUMMARY_OUTPUT_PATH}")
+
 
 if __name__ == "__main__":
     main()

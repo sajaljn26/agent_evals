@@ -1,4 +1,12 @@
-users_data = {
+from typing import Any, TypedDict
+
+
+class PurchaseRecord(TypedDict):
+    price: int
+    date: str
+
+
+users_data: dict[str, dict[str, PurchaseRecord]] = {
     "user123": {
         "book": {"price": 23, "date": "2026-10-5"},
         "pen": {"price": 7, "date": "2026-10-3"},
@@ -39,4 +47,15 @@ users_data = {
         "paintbrush": {"price": 9, "date": "2026-10-15"},
         "canvas": {"price": 25, "date": "2026-7-30"},
     },
+    "user133": {
+        "tablet": {"price": 199, "date": "2026-11-10"},
+    },
 }
+
+# In-memory side-effect store mutated by issue_refund_ticket() for outcome grading.
+REFUND_TICKETS: list[dict[str, Any]] = []
+
+
+def reset_state() -> None:
+    """Clear all in-memory refund tickets so each eval trial starts isolated."""
+    REFUND_TICKETS.clear()

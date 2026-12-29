@@ -16,6 +16,9 @@ jobs:
     env:
       GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
       PYTHONPATH: .
+      MOCK_TODAY_DATE: "2026-10-28"
+      NUM_TRIALS: "1"
+      SKIP_TRACE_METRICS: "0"
 
     steps:
       - name: Checkout repository
@@ -41,6 +44,7 @@ jobs:
           echo "EOF" >> $GITHUB_OUTPUT
 
       - name: Parse results
+        id: parse
         if: always()
         run: |
           OUTPUT="${{ steps.eval.outputs.output }}"
@@ -89,17 +93,19 @@ jobs:
       - name: Install dev dependencies
         run: uv sync --frozen --dev
       - name: Run ruff
-        run: uv run ruff check .
+        run: uv run ruff check agent/ evaluations/ tests/
       - name: Run mypy
         run: uv run mypy agent/ evaluations/
 
   test:
     name: Unit Tests
     runs-on: ubuntu-latest
+    env:
+      MOCK_TODAY_DATE: "2026-10-28"
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v3
       - name: Install dev dependencies
         run: uv sync --frozen --dev
       - name: Run pytest
-        run: uv run pytest tests/ -v
+        run: uv run pytest tests/unit/ -v

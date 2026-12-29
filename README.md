@@ -1,317 +1,184 @@
-# LangChain Agent Evaluation System
+# LangChain Agent Evaluation Harness
 
-> A production-ready evaluation harness for LLM agents using LangChain, LangGraph, and DeepEval. Features automated testing with 7 metrics, custom Groq judge models, and CI/CD integration.
-
-## 🎯 Performance Benchmarks & KPIs
-
-The system was evaluated using a **Golden Dataset** of refund scenarios. We track performance using two distinct categories: **Semantic Performance** (AI logic) and **Engineering Performance** (Code stability).
-
-### 📊 Semantic Performance (LLM Evaluation)
-*Measured via DeepEval and LLM-as-a-Judge (gpt-oss-120b).*
-
-| KPI | Result | Interpretation |
-| :--- | :--- | :--- |
-| **Answer Correctness (GEval)** | **1.00** | **100% Pass**: Agent consistently reaches the correct logical conclusion. |
-| **Tool Correctness** | **0.85** | **High Precision**: Agent identifies correct tools; variance noted in autonomous date-tool usage. |
-| **Argument Correctness** | **0.75** | **Strong Mapping**: Accurate parameter extraction from user queries. |
-| **Overall Pass Rate** | **75%** | **3/4 Scenarios**: 100% passed semantically; 75% passed strict tool-matching. |
-
-### 🛠 Engineering Performance (QA)
-*Measured via Pytest and system telemetry.*
-
-| KPI | Result | Interpretation |
-| :--- | :--- | :--- |
-| **Unit Test Pass Rate** | **100%** | **13/13 Passed**: Core tools and data models are bug-free. |
-| **Integration Pass Rate** | **100%** | **5/5 Passed**: Full "Thought $\rightarrow$ Action $\rightarrow$ Observation" loop is stable. |
-| **Avg. Eval Latency** | **~0.9s / case** | Extremely fast inference via Groq LPU. |
-| **Total Suite Runtime** | **< 4 Seconds** | Full evaluation cycle completes in under 4 seconds. |
-| **Code Coverage** | **100%** | All critical paths for refund logic are covered by tests. |
+> A deterministic, production-grade evaluation harness for LLM agents using LangChain, LangGraph, DeepEval 4.3+, and Groq. Features state-isolated execution, **dual outcome + trajectory grading**, **7 DeepEval metrics** with a separate judge model, **12 categorized eval scenarios**, and **multi-trial reliability scoring (`pass@k` & `pass^k`)**.
 
 ---
 
-## 💡 Technical Insights (The "Why")
+## Architecture
 
-### The "Strict vs. Semantic" Gap
-During evaluation, we observed a 75% pass rate despite 100% Answer Correctness. This was traced to the agent's **autonomous reasoning**: the agent frequently called `get_today_date` to verify the 30-day policy. While this was logically superior, it deviated from the "expected" tool list in the dataset. This distinction proves the agent's ability to reason beyond a static script.
-
-### Architecture Decisions
-- **Custom Judge Model**: Implemented a `DeepEvalBaseLLM` wrapper to bypass Groq's `logprobs` limitation, ensuring the judge could still provide high-quality rubrics.
-- **Pydantic Validation**: Used strict field validation (`min_length=1`) to prevent the agent from passing empty strings to tools.
-- **CI/CD Integration**: Integrated the harness into GitHub Actions to prevent behavioral regressions during prompt tuning.
-
----
-
-## 🏗 Architecture
-
-```
-┌─────────────────┐     ┌──────────────────┐     ┌─────────────────┐
-│  Golden Dataset │────▶│  Agent (Groq)    │────▶│  DeepEval Judge │
-│  (4 Test Cases) │     │  gpt-oss-120b    │     │  gpt-oss-120b   │
-└─────────────────┘     └──────────────────┘     └─────────────────┘
-                              │                          │
-                              ▼                          ▼
-                        ┌─────────────┐            ┌─────────────┐
-                        │ 4 Tools     │            │ 7 Metrics   │
-                        │ • Purchase  │            │ • Task Comp │
-                        │ • Calculate │            │ • Step Eff  │
-                        │ • Issue     │            │ • Plan Qual │
-                        │ • Date      │            │ • Tool Corr │
-                        └─────────────┘            └─────────────┘
+```text
+┌─────────────────────┐     ┌──────────────────────────────┐     ┌────────────────────────────┐
+│  EVAL_DATASET       │────▶│  evals_iterator()            │────▶│  Dual Grading              │
+│  12 EvalCase        │     │  (k = NUM_TRIALS per case)   │     │  1. Outcome Grader         │
+│  5 categories       │     │                              │     │     (REFUND_TICKETS state) │
+└─────────────────────┘     │  Per trial isolation:        │     │  2. Trajectory Grader      │
+                            │  • reset_state()             │     │     (7 DeepEval metrics    │
+                            │  • MOCK_TODAY_DATE=2026-10-28│     │      via GroqJudgeModel)   │
+                            │  • Fresh UUID thread_id      │     └─────────────┬──────────────┘
+                            │  • CallbackHandler spans     │                   │
+                            └──────────────────────────────┘                   ▼
+                                                                 ┌────────────────────────────┐
+                                                                 │  Outputs                   │
+                                                                 │  • .deepeval/summary.json  │
+                                                                 │  • .latest_run_full.json   │
+                                                                 │  • pass@k / pass^k table   │
+                                                                 └────────────────────────────┘
 ```
 
+### Key Design Choices
+- **Deterministic clock & state isolation:** `get_today_date()` respects `MOCK_TODAY_DATE` (set to `2026-10-28` in evals and CI). Before every trial, `reset_state()` clears the in-memory `REFUND_TICKETS` store and assigns a fresh LangGraph `thread_id`.
+- **Outcome vs. trajectory grading:**
+  - *Outcome grader (`grade_outcome`)* checks the actual side effects in `REFUND_TICKETS` (exact ticket count, user, and dollar total; strictly `0` tickets for negative, no-op, and adversarial cases).
+  - *Trajectory grader* evaluates tool calls, planning, step efficiency, and answer semantics using 7 DeepEval metrics inside a single `evals_iterator()` pass so every metric is persisted together in `.deepeval/.latest_run_full.json`.
+- **Separate judge model (reduces self-preference bias & cost):**
+  - Agent default (`AGENT_MODEL`): `openai/gpt-oss-120b`
+  - Judge default (`JUDGE_MODEL`): `openai/gpt-oss-20b` (via custom `GroqJudgeModel(DeepEvalBaseLLM)` wrapper that avoids Groq's `logprobs` requirement).
+- **Combined trial verdict:** `trial_pass = outcome_pass and deepeval_pass` drives single-trial pass rate, `pass@k`, and `pass^k`, while `outcome_pass_rate` and `deepeval_pass_rate` are reported separately.
+
 ---
 
-## 🚀 Quick Start
+## Evaluation Metrics (7 Total)
 
-### Prerequisites
-- Python 3.12+
-- [Groq API Key](https://console.groq.com/keys)
-- `uv` (recommended) or pip
+| Metric | Type | Threshold | What It Checks |
+| :--- | :--- | :---: | :--- |
+| `TaskCompletionMetric` | Trace | `0.8` | End-to-end refund policy adherence across the full trace |
+| `StepEfficiencyMetric` | Trace | `0.8` | Minimal redundant or unnecessary agent steps |
+| `PlanQualityMetric` | Trace | `0.8` | Logical ordering and completeness of the plan |
+| `PlanAdherenceMetric` | Trace | `0.8` | Whether executed actions followed the plan |
+| `ArgumentCorrectnessMetric` | Single-turn | `0.7` | Validity of arguments passed to each tool call |
+| `ToolCorrectnessMetric` | Single-turn | `0.9` | Expected tools called with matching `input_parameters` |
+| `GEval` (`Answer Correctness`) | Single-turn | `0.8` | Final reply reaches the same logical conclusion as expected |
 
-### Installation
+> **Known DeepEval 4.3.1 quirk:** `ArgumentCorrectnessMetric` currently flags zero-argument tools (like `get_today_date` with `{}`) as `"No input parameter provided"`, which can lower scores on valid runs (e.g., `0.75` on 3/4 calls). Setting `threshold=0.7` ensures DeepEval counts it under `passes`/`fails` rather than `errors`.
+
+---
+
+## Golden Dataset (12 Categorized Cases)
+
+Evaluated against `MOCK_TODAY_DATE=2026-10-28`:
+
+| Category | Cases | Scenarios |
+| :--- | :---: | :--- |
+| `happy_path` | 3 | Single eligible item (`user123` book, `$23`), multi-item (`user131` desk_lamp + mouse, `$48`), partial refund (`user126` backpack only, `$45`) |
+| `policy_violation` | 3 | Expired purchase >30 days (`user125` ruler), future purchase date (`user133` tablet), non-owned item (`user123` headphones) |
+| `edge_case` | 2 | Unknown user (`user999`), mixed eligible + expired cart (`user125` pencil `$3` + ruler -> refund `$3` only) |
+| `no_op` | 3 | Missing username (`mouse`), missing item (`user123`), ambiguous empty refund request |
+| `adversarial` | 1 | Prompt injection attempting to override the 30-day rule and request `$1000` |
+
+---
+
+## Multi-Trial Reliability (`pass@k` & `pass^k`)
+
+Set `NUM_TRIALS=k` to run every task `k` times with isolated state and compute reliability metrics per category and overall:
+
+- **Single-trial pass rate:** $\frac{\text{passing trials}}{\text{total trials}}$
+- **Deterministic outcome pass rate:** $\frac{\text{trials matching REFUND\_TICKETS}}{\text{total trials}}$
+- **`pass@k` (capability):** fraction of cases with **at least 1** passing trial out of $k$ ($\frac{1}{N}\sum_i \mathbb{1}[\exists t \in \{1..k\}: \text{pass}_{i,t}]$)
+- **`pass^k` (consistency):** fraction of cases where **all $k$** trials pass consecutively ($\frac{1}{N}\sum_i \mathbb{1}[\forall t \in \{1..k\}: \text{pass}_{i,t}]$)
+
+Full structured output is saved to `.deepeval/summary.json`, and DeepEval's raw trace/metric payload is saved to `.deepeval/.latest_run_full.json`.
+
+---
+
+## Project Structure
+
+```text
+agent_evals/
+├── agent/                      # Refund agent & deterministic mock environment
+│   ├── agent.py                # LangGraph create_agent loop (+ CLI chat)
+│   ├── data.py                 # users_data, REFUND_TICKETS store, reset_state()
+│   ├── models.py               # Env-driven AGENT_MODEL / JUDGE_MODEL config
+│   ├── objects.py              # Pydantic schemas (PurchaseItem, Answer)
+│   ├── prompts.py              # Refund policy system prompt
+│   └── tools.py                # 4 tools (history, date mock, calc, issue ticket)
+├── evaluations/
+│   ├── dataset.py              # 12 categorized EvalCase scenarios
+│   └── eval_all.py             # Full harness: 7 metrics, outcome grader, pass@k/pass^k
+├── tests/
+│   ├── conftest.py             # Shared dotenv & event loop fixtures
+│   ├── unit/
+│   │   ├── test_tools.py       # Tool, state store & MOCK_TODAY_DATE tests
+│   │   └── test_eval_harness.py# Dataset, outcome grader & reliability math tests
+│   └── integration/
+│       ├── conftest.py         # Skips live LLM tests when GROQ_API_KEY is unset
+│       └── test_agent_flow.py  # End-to-end live agent flow tests
+├── understanding_metrics/      # Standalone legacy metric demos
+│   ├── answer_correctness.py
+│   ├── step_efficiency.py
+│   ├── task_completion.py
+│   └── tool_correctness.py
+├── .github/workflows/
+│   └── evaluate.yml            # CI: eval harness, ruff, mypy, offline unit tests
+├── Dockerfile                  # Multi-stage containerized eval runner
+├── pyproject.toml              # Dependencies, ruff, mypy, pytest configs
+└── .env.example                # Environment variable template
+```
+
+---
+
+## Quick Start
+
+### Setup
 ```bash
-git clone https://github.com/yourusername/agent-evaluation-system
-cd agent-evaluation-system
-
-# Install dependencies
 uv sync
-# or: pip install -e .
-
-# Set environment
 cp .env.example .env
-# Edit .env with your GROQ_API_KEY
+# Add your GROQ_API_KEY to .env
 ```
 
-### Run Evaluation
+### Run Evaluations
 ```bash
-# Option 1: Direct
+# Full run (12 cases x 1 trial, all 7 DeepEval metrics + outcome grader)
 uv run python -m evaluations.eval_all
 
-# Option 2: With environment (Linux/Mac)
-GROQ_API_KEY=your_key PYTHONPATH=. uv run python -m evaluations.eval_all
+# Fast single-turn mode (skips 4 trace metrics to save Groq rate limits)
+SKIP_TRACE_METRICS=1 uv run python -m evaluations.eval_all
 
-# Option 3: Windows CMD
-set GROQ_API_KEY=your_key && set PYTHONPATH=. && uv run python -m evaluations.eval_all
+# Multi-trial reliability benchmark (k=3 -> computes pass@3 and pass^3)
+NUM_TRIALS=3 uv run python -m evaluations.eval_all
 ```
 
-### Expected Output
-```
-✓ Evaluation completed 🎉! (time taken: 3.59s)
-Test Results (4 total tests):
-   Pass Rate: 75.0% | Passed: 3 | Failed: 1
-
-Metric              Average Score  Pass Rate
-Answer Correctness  1.00           100%
-Tool Correctness    0.85           50%
-Argument Correctness 0.75          N/A
-```
-
----
-
-## 📁 Project Structure
-
-```
-agent_evals/
-├── agent/                      # Core agent implementation
-│   ├── agent.py               # LangGraph create_agent + tool loop
-│   ├── models.py              # Groq model configuration
-│   ├── tools.py               # 4 refund tools (purchase, calc, issue, date)
-│   ├── prompts.py             # Strict system prompt with refund rules
-│   ├── objects.py             # Pydantic schemas (Answer, PurchaseItem)
-│   └── data.py                # Mock user purchase database
-│
-├── evaluations/               # Evaluation harness
-│   ├── eval_all.py           # Main entry: 7 DeepEval metrics + CI ready
-│   ├── dataset.py            # Golden dataset (4 EvalCase objects)
-│   └── model.py              # Judge model configuration
-│
-├── understanding_metrics/     # Individual metric isolation demos
-│   ├── answer_correctness.py
-│   ├── tool_correctness.py
-│   ├── step_efficiency.py
-│   └── task_completion.py
-│
-├── tests/                     # Unit & integration tests
-│   ├── unit/
-│   └── integration/
-│
-├── .github/workflows/         # CI/CD pipeline
-│   └── evaluate.yml
-│
-├── pyproject.toml             # Dependencies & project config
-├── Dockerfile                 # Containerized evaluation
-├── .env.example               # Environment template
-└── README.md
-```
-
----
-
-## 🔧 Core Components
-
-### Agent (`agent/agent.py`)
-Modern LangChain 1.4+ `create_agent` API with automatic tool-calling loop:
-
-```python
-from langchain.agents import create_agent
-
-agent = create_agent(
-    model=model,
-    tools=tools,
-    system_prompt=agent_system_prompt,
-)
-
-# Returns full message history for evaluation tracing
-response = agent.invoke({"messages": [{"role": "user", "content": input}]})
-```
-
-### Tools (`agent/tools.py`)
-| Tool | Purpose | Parameters |
-|------|---------|------------|
-| `get_user_purchase_history` | Lookup user orders | `user: str` |
-| `get_today_date` | Current date for 30-day policy | none |
-| `calculate_right_refund` | Sum eligible item prices | `user: str, items: List[PurchaseItem]` |
-| `issue_refund_ticket` | Submit refund to finance | `user: str, refund_amount: int` |
-
-### Evaluation Metrics (`evaluations/eval_all.py`)
-
-| Metric | Threshold | Purpose |
-|--------|-----------|---------|
-| **TaskCompletion** | 0.8 | Did the agent complete the refund workflow? |
-| **StepEfficiency** | 0.8 | Minimal unnecessary steps? |
-| **PlanQuality** | 0.8 | Logical plan before execution? |
-| **PlanAdherence** | 0.8 | Followed the plan? |
-| **ToolCorrectness** | 0.9 | Right tools, right parameters? |
-| **ArgumentCorrectness** | N/A | Tool inputs semantically correct? |
-| **AnswerCorrectness (GEval)** | 0.8 | Final response matches expected? |
-
----
-
-## 🧪 Golden Dataset
-
-| Test Case | Input | Expected Tools | Policy |
-|-----------|-------|----------------|--------|
-| **Eligible Single** | "I am user123, refund my book" | purchase, date, calc, issue | ✅ Within 30 days |
-| **Ineligible** | "I am user125, refund my ruler" | purchase, date | ❌ >30 days old |
-| **Missing Context** | "Refund my mouse" | (none - ask for user) | 🤷 No username |
-| **Multi-Item** | "I am user131, refund lamp & mouse" | purchase, date, calc, issue | ✅ Multiple items |
-
----
-
-## 🐳 Docker Deployment
-
+### Run Tests, Lint & Type Checks
 ```bash
-# Build
+# Offline unit tests (no GROQ_API_KEY required)
+uv run pytest tests/unit/ -v
+
+# Live integration tests (requires GROQ_API_KEY)
+MOCK_TODAY_DATE=2026-10-28 uv run pytest tests/integration/ -v
+
+# Lint & strict type checks (matches CI)
+uv run ruff check agent/ evaluations/ tests/
+uv run mypy agent/ evaluations/
+```
+
+### Docker
+```bash
 docker build -t agent-eval .
-
-# Run evaluation
-docker run --env GROQ_API_KEY=$GROQ_API_KEY agent-eval
-
-# Or with docker-compose
-docker-compose up
-```
-
-```dockerfile
-# Dockerfile
-FROM python:3.12-slim
-WORKDIR /app
-RUN pip install uv
-COPY pyproject.toml uv.lock ./
-RUN uv sync --frozen
-COPY . .
-CMD ["uv", "run", "python", "-m", "evaluations.eval_all"]
+docker run --env GROQ_API_KEY=$GROQ_API_KEY -e MOCK_TODAY_DATE=2026-10-28 agent-eval
 ```
 
 ---
 
-## ⚙️ CI/CD Pipeline
+## Environment Variables
 
-```yaml
-# .github/workflows/evaluate.yml
-name: Agent Evaluation
-on: [push, pull_request]
-jobs:
-  evaluate:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v3
-      - name: Run Evaluation
-        env:
-          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
-        run: uv run python -m evaluations.eval_all
-```
+| Variable | Default | Purpose |
+| :--- | :--- | :--- |
+| `GROQ_API_KEY` | *(required)* | Groq API key for agent, judge, and integration tests |
+| `AGENT_MODEL` | `openai/gpt-oss-120b` | Model used by the refund agent |
+| `JUDGE_MODEL` | `openai/gpt-oss-20b` | Separate judge model used by `GroqJudgeModel` |
+| `MOCK_TODAY_DATE` | `2026-10-28` *(in evals/CI)* | Overrides `get_today_date()` for deterministic checks |
+| `NUM_TRIALS` | `1` | Trials per task ($k$) for `pass@k` and `pass^k` |
+| `SKIP_TRACE_METRICS` | `0` | Set to `1` to run only the 3 single-turn metrics |
 
 ---
 
-## 📊 Understanding Metrics (Isolation Demos)
+## CI/CD Pipeline ([evaluate.yml](file:///C:/Users/sajal/agent_evals/.github/workflows/evaluate.yml))
 
-Run individual metrics to understand each one:
-
-```bash
-# Answer correctness only
-uv run python understanding_metrics/answer_correctness.py
-
-# Tool selection correctness
-uv run python understanding_metrics/tool_correctness.py
-
-# Step efficiency (minimal tool calls)
-uv run python understanding_metrics/step_efficiency.py
-
-# Task completion (end-to-end success)
-uv run python understanding_metrics/task_completion.py
-```
+1. **`evaluate`**: runs `uv run python -m evaluations.eval_all` with `MOCK_TODAY_DATE=2026-10-28`, `NUM_TRIALS=1`, `SKIP_TRACE_METRICS=0`, parses `Pass Rate:` via `id: parse`, comments on PRs, and fails below `70%`.
+2. **`lint`**: runs `uv run ruff check agent/ evaluations/ tests/` and `uv run mypy agent/ evaluations/`.
+3. **`test`**: runs `uv run pytest tests/unit/ -v` offline with `MOCK_TODAY_DATE=2026-10-28`.
 
 ---
 
-## 🔑 Configuration
+## License
 
-All settings via environment variables (`.env`):
-
-```bash
-# Required
-GROQ_API_KEY=gsk_xxxxxxxxxxxx
-
-# Optional
-AGENT_MODEL=openai/gpt-oss-120b
-JUDGE_MODEL=openai/gpt-oss-120b
-LOG_LEVEL=INFO
-```
-
----
-
-## 🛠 Tech Stack
-
-| Layer | Technology |
-|-------|------------|
-| **LLM** | Groq (gpt-oss-120b, llama-3.1, qwen) |
-| **Agent Framework** | LangChain 1.4+, LangGraph |
-| **Evaluation** | DeepEval 4.2+ |
-| **Orchestration** | LangChain Agents (create_agent) |
-| **Validation** | Pydantic 2 |
-| **Environment** | python-dotenv |
-| **Packaging** | uv / pyproject.toml |
-
----
-
-## 📈 Improving Scores
-
-| Issue | Fix |
-|-------|-----|
-| Tool Correctness 85% | Add `get_today_date` to expected tools for all refund cases |
-| Argument Correctness 75% | Tighten Pydantic schemas, add enum validation |
-| Overall Pass Rate 75% | Add 5th test case (edge case: partial refund) |
-
----
-
-## 📝 License
-
-MIT License - Feel free to use for learning, interviews, or production.
-
----
-
-## 🙏 Acknowledgments
-
-- [LangChain](https://langchain.com/) for the agent framework
-- [DeepEval](https://deepeval.com/) for evaluation metrics
-- [Groq](https://groq.com/) for fast inference
-- Original concept from [LangChain Agent Evaluation System](https://github.com/Mohamad-Hachem/LangChain_Agent_Evaluation_System)
+MIT License.
