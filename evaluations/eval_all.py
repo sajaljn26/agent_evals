@@ -1,5 +1,7 @@
+import asyncio
 import json
 import os
+import time
 from collections import defaultdict
 from datetime import UTC, datetime
 from pathlib import Path
@@ -23,6 +25,7 @@ from deepeval.models import DeepEvalBaseLLM
 from deepeval.test_case import LLMTestCase, SingleTurnParams, ToolCall, ToolCallParams
 from deepeval.tracing import update_current_trace
 from dotenv import load_dotenv
+from langchain_google_genai import ChatGoogleGenerativeAI
 from langchain_groq import ChatGroq
 
 from agent.data import REFUND_TICKETS, reset_state
@@ -37,6 +40,12 @@ def _content_to_str(content: Any) -> str:
     """Normalize LangChain message content into a plain string."""
     if isinstance(content, str):
         return content
+    if isinstance(content, list):
+        parts = [
+            block["text"] if isinstance(block, dict) and "text" in block else str(block)
+            for block in content
+        ]
+        return "".join(parts)
     return str(content)
 
 
@@ -59,6 +68,55 @@ class GroqJudgeModel(DeepEvalBaseLLM):
 
     def get_model_name(self) -> str:
         return self.model_name or ""
+
+
+class GeminiJudgeModel(DeepEvalBaseLLM):
+    """Custom DeepEval judge wrapper over Gemini (handles large traces + 429 retries)."""
+
+    def __init__(self, model_name: str | None = None) -> None:
+        resolved = model_name or os.getenv("JUDGE_MODEL") or "gemini-3.5-flash-lite"
+        self.model_name = resolved
+        self._model = ChatGoogleGenerativeAI(model=resolved, temperature=0.0)
+
+    def load_model(self, *args: Any, **kwargs: Any) -> Any:
+        return self._model
+
+    def generate(self, prompt: str) -> str:
+        for attempt in range(4):
+            try:
+                return _content_to_str(self._model.invoke(prompt).content)
+            except Exception as exc:
+                if "429" in str(exc) or "RESOURCE_EXHAUSTED" in str(exc):
+                    if attempt == 3:
+                        raise
+                    time.sleep(2 ** (attempt + 1))
+                    continue
+                raise
+        raise RuntimeError("Unreachable retry state")
+
+    async def a_generate(self, prompt: str) -> str:
+        for attempt in range(4):
+            try:
+                return _content_to_str((await self._model.ainvoke(prompt)).content)
+            except Exception as exc:
+                if "429" in str(exc) or "RESOURCE_EXHAUSTED" in str(exc):
+                    if attempt == 3:
+                        raise
+                    await asyncio.sleep(2 ** (attempt + 1))
+                    continue
+                raise
+        raise RuntimeError("Unreachable retry state")
+
+    def get_model_name(self) -> str:
+        return f"gemini:{self.model_name}"
+
+
+def build_judge_model() -> DeepEvalBaseLLM:
+    """Build the configured DeepEval judge model (Groq by default, or Gemini)."""
+    provider = os.getenv("JUDGE_PROVIDER", "groq").strip().lower()
+    if provider == "gemini":
+        return GeminiJudgeModel(model_name=os.getenv("JUDGE_MODEL"))
+    return GroqJudgeModel(model_name=os.getenv("JUDGE_MODEL", "openai/gpt-oss-20b"))
 
 
 ARG_METRIC_EXCLUDED_TOOLS = frozenset({"get_today_date", "issue_refund_ticket"})
@@ -154,11 +212,11 @@ For an information-only request, answer the question without issuing a ticket.
 def build_metrics() -> tuple[list[BaseMetric], list[BaseMetric]]:
     """Define the 4 trace metrics and 3 single-turn metrics used to evaluate the agent.
 
-    Uses a separate smaller judge model (openai/gpt-oss-20b by default) against
-    the 120b agent to reduce self-preference bias and evaluation cost.
+    Uses JUDGE_PROVIDER (groq by default, or gemini) to keep the judge separate
+    from the 120b agent, reducing self-preference bias and bypassing Groq's 8K TPM
+    limit on large trace metrics.
     """
-    judge_model_name = os.getenv("JUDGE_MODEL", "openai/gpt-oss-20b")
-    eval_model = GroqJudgeModel(model_name=judge_model_name)
+    eval_model = build_judge_model()
 
     trace_metrics: list[BaseMetric] = [
         TaskCompletionMetric(
@@ -570,7 +628,7 @@ def main() -> None:
         "timestamp": datetime.now(UTC).isoformat(),
         "mock_today_date": mock_today,
         "agent_model": os.getenv("AGENT_MODEL", "openai/gpt-oss-120b"),
-        "judge_model": os.getenv("JUDGE_MODEL", "openai/gpt-oss-20b"),
+        "judge_model": f"{os.getenv('JUDGE_PROVIDER', 'groq')}:{os.getenv('JUDGE_MODEL', 'default')}",
         "skip_trace_metrics": skip_traces,
         "metrics_count": len(active_metrics),
         "num_cases": len(EVAL_DATASET),
