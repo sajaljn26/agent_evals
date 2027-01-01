@@ -40,6 +40,7 @@ class TestMetricsConfig:
     def test_metrics_counts_and_thresholds(self, monkeypatch):
         monkeypatch.delenv("JUDGE_MODEL", raising=False)
         monkeypatch.delenv("INCLUDE_PLAN_METRICS", raising=False)
+        monkeypatch.setenv("GROQ_API_KEY", "gsk_dummy_test_key")
         trace_metrics, single_turn_metrics = build_metrics()
         assert len(trace_metrics) == 2  # TaskCompletion, StepEfficiency (PlanQuality/PlanAdherence behind flag)
         assert len(single_turn_metrics) == 3
@@ -48,6 +49,7 @@ class TestMetricsConfig:
 
     def test_include_plan_metrics_flag(self, monkeypatch):
         monkeypatch.delenv("JUDGE_MODEL", raising=False)
+        monkeypatch.setenv("GROQ_API_KEY", "gsk_dummy_test_key")
         monkeypatch.setenv("INCLUDE_PLAN_METRICS", "1")
         trace_metrics, single_turn_metrics = build_metrics()
         assert len(trace_metrics) == 4  # All 4 trace metrics when flag is enabled
@@ -173,6 +175,7 @@ class TestRootCauseFixes:
 
     def test_filtered_metric_does_not_mutate_original_test_case(self, monkeypatch):
         monkeypatch.delenv("JUDGE_MODEL", raising=False)
+        monkeypatch.setenv("GROQ_API_KEY", "gsk_dummy_test_key")
         _, single_turn_metrics = build_metrics()
         arg_metric = single_turn_metrics[0]
         assert isinstance(arg_metric, FilteredArgumentCorrectnessMetric)
