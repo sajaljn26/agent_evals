@@ -53,13 +53,14 @@ jobs:
         run: |
           echo "=== Starting evaluation ==="
           uv run python -m evaluations.eval_all 2>&1 | tee eval_output.txt
-          echo "=== Evaluation completed ==="
+          echo "=== Evaluation completed with exit code: ${PIPESTATUS[0]} ==="
 
       - name: Show full evaluation output
         if: always()
         run: |
           echo "=== FULL EVALUATION OUTPUT ==="
           cat eval_output.txt
+          echo "=== END OUTPUT ==="
 
       - name: Parse results
         id: parse
@@ -68,8 +69,8 @@ jobs:
           echo "=== Reading output file ==="
           cat eval_output.txt
           echo "=== Parsing results ==="
-          # Extract pass rate
-          PASS_RATE=$(cat eval_output.txt | grep -oP 'Pass Rate: \K[\d.]+' || echo "0")
+          # Extract pass rate - try multiple patterns
+          PASS_RATE=$(cat eval_output.txt | grep -oP 'Pass Rate: \K[\d.]+' || cat eval_output.txt | grep -oP 'Pass Rate: \K[\d.]+' || echo "0")
           PASSED=$(cat eval_output.txt | grep -oP 'Passed: \K\d+' || echo "0")
           FAILED=$(cat eval_output.txt | grep -oP 'Failed: \K\d+' || echo "0")
           
