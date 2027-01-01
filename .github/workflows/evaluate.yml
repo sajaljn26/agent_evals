@@ -51,24 +51,21 @@ jobs:
       - name: Run evaluation
         id: eval
         run: |
-          set -e
-          OUTPUT=$(uv run python -m evaluations.eval_all 2>&1)
-          echo "$OUTPUT"
-          echo "output<<EOF" >> $GITHUB_OUTPUT
-          echo "$OUTPUT" >> $GITHUB_OUTPUT
-          echo "EOF" >> $GITHUB_OUTPUT
+          echo "=== Starting evaluation ==="
+          uv run python -m evaluations.eval_all 2>&1 | tee eval_output.txt
+          echo "=== Evaluation completed ==="
 
       - name: Parse results
         id: parse
         if: always()
         run: |
-          OUTPUT="${{ steps.eval.outputs.output }}"
-          echo "=== PARSE OUTPUT ==="
-          echo "$OUTPUT" | tail -30
+          echo "=== Reading output file ==="
+          cat eval_output.txt
+          echo "=== Parsing results ==="
           # Extract pass rate
-          PASS_RATE=$(echo "$OUTPUT" | grep -oP 'Pass Rate: \K[\d.]+' || echo "0")
-          PASSED=$(echo "$OUTPUT" | grep -oP 'Passed: \K\d+' || echo "0")
-          FAILED=$(echo "$OUTPUT" | grep -oP 'Failed: \K\d+' || echo "0")
+          PASS_RATE=$(cat eval_output.txt | grep -oP 'Pass Rate: \K[\d.]+' || echo "0")
+          PASSED=$(cat eval_output.txt | grep -oP 'Passed: \K\d+' || echo "0")
+          FAILED=$(cat eval_output.txt | grep -oP 'Failed: \K\d+' || echo "0")
           
           echo "pass_rate=$PASS_RATE" >> $GITHUB_OUTPUT
           echo "passed=$PASSED" >> $GITHUB_OUTPUT
