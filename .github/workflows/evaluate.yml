@@ -39,10 +39,14 @@ jobs:
 
       - name: Debug - check Python and deps
         run: |
+          echo "=== Python version ==="
           uv run python --version
+          echo "=== Checking imports ==="
           uv run python -c "import deepeval; print('deepeval:', deepeval.__version__)"
           uv run python -c "import langchain_groq; print('langchain_groq ok')"
           uv run python -c "import langchain_google_genai; print('langchain_google_genai ok')"
+          echo "=== Env vars ==="
+          env | grep -E '(GROQ|GEMINI|MOCK|NUM|SKIP|INCLUDE|JUDGE)' | head -20
 
       - name: Run evaluation
         id: eval
@@ -59,6 +63,8 @@ jobs:
         if: always()
         run: |
           OUTPUT="${{ steps.eval.outputs.output }}"
+          echo "=== PARSE OUTPUT ==="
+          echo "$OUTPUT" | tail -30
           # Extract pass rate
           PASS_RATE=$(echo "$OUTPUT" | grep -oP 'Pass Rate: \K[\d.]+' || echo "0")
           PASSED=$(echo "$OUTPUT" | grep -oP 'Passed: \K\d+' || echo "0")
@@ -120,8 +126,11 @@ jobs:
         run: uv sync --frozen --dev
       - name: Debug - check pytest
         run: |
+          echo "=== Python version ==="
           uv run python --version
+          echo "=== pytest version ==="
           uv run pytest --version
+          echo "=== Checking imports ==="
           uv run python -c "import deepeval; print('deepeval ok')"
       - name: Run pytest
         run: uv run pytest tests/unit/ -v
