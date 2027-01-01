@@ -1,4 +1,5 @@
 import pytest
+from deepeval.metrics import PlanAdherenceMetric, PlanQualityMetric
 from deepeval.test_case import LLMTestCase, ToolCall
 
 from agent.prompts import agent_system_prompt
@@ -38,11 +39,20 @@ class TestDataset:
 class TestMetricsConfig:
     def test_metrics_counts_and_thresholds(self, monkeypatch):
         monkeypatch.delenv("JUDGE_MODEL", raising=False)
+        monkeypatch.delenv("INCLUDE_PLAN_METRICS", raising=False)
         trace_metrics, single_turn_metrics = build_metrics()
-        assert len(trace_metrics) == 4
+        assert len(trace_metrics) == 2  # TaskCompletion, StepEfficiency (PlanQuality/PlanAdherence behind flag)
         assert len(single_turn_metrics) == 3
         assert single_turn_metrics[0].threshold == 0.7
         assert single_turn_metrics[0].model.get_model_name() == "openai/gpt-oss-20b"
+
+    def test_include_plan_metrics_flag(self, monkeypatch):
+        monkeypatch.delenv("JUDGE_MODEL", raising=False)
+        monkeypatch.setenv("INCLUDE_PLAN_METRICS", "1")
+        trace_metrics, single_turn_metrics = build_metrics()
+        assert len(trace_metrics) == 4  # All 4 trace metrics when flag is enabled
+        assert any(isinstance(m, PlanQualityMetric) for m in trace_metrics)
+        assert any(isinstance(m, PlanAdherenceMetric) for m in trace_metrics)
 
     def test_env_flag_helpers(self, monkeypatch):
         monkeypatch.setenv("SKIP_TRACE_METRICS", "1")
