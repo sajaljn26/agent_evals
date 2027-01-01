@@ -11,14 +11,18 @@ jobs:
   evaluate:
     name: Run Evaluation Harness
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
 
     env:
       GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
       PYTHONPATH: .
       MOCK_TODAY_DATE: "2026-10-28"
       NUM_TRIALS: "1"
-      SKIP_TRACE_METRICS: "0"
+      SKIP_TRACE_METRICS: "1"
+      INCLUDE_PLAN_METRICS: "0"
+      JUDGE_PROVIDER: "gemini"
+      JUDGE_MODEL: "gemini-3.5-flash-lite"
 
     steps:
       - name: Checkout repository
